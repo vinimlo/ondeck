@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ondeck"
+version = "0.1.0.dev0"
+description = "A small local proxy that moves your coding agent to the next account in your queue when the current one runs out of quota."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "Apache-2.0"}
+authors = [{name = "The ondeck authors"}]
+dependencies = []
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[project.urls]
+Homepage = "https://github.com/vinimlo/ondeck"
+Source = "https://github.com/vinimlo/ondeck"
+Issues = "https://github.com/vinimlo/ondeck/issues"
+
+[project.scripts]
+ondeck = "ondeck:main"
+
+# the same command with no console window: what the Windows service runs
+[project.gui-scripts]
+ondeckw = "ondeck:main"
+
+[tool.setuptools]
+py-modules = ["ondeck"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+ignore = ["E402"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ondeck", "conftest", "wsfake"]
