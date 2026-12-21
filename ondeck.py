@@ -55,6 +55,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -95,6 +96,7 @@ class ProviderConfig(NamedTuple):
     queue: list  # of Seat, in order
     command: str  # the agent's executable, run in a queue folder to refresh its login
     upstream: str | None = None  # None: the adapter's own
+    return_max_tokens: int | None = None  # a session pinned to a reserve goes back to the main up to this context
 
 
 class ExtensionSource(NamedTuple):
@@ -142,7 +144,7 @@ def _seat(item) -> Seat | None:
 def _provider(name: str, section, dropped: list) -> ProviderConfig:
     if not isinstance(section, dict):
         raise ConfigError(f"`{name}` must be an object with a `queue`")
-    extra = set(section) - {"queue", "command", "upstream"}
+    extra = set(section) - {"queue", "command", "upstream", "return_max_tokens"}
     if extra:
         raise ConfigError(f"`{name}` has an unknown key: {sorted(extra)[0]}")
     queue = section.get("queue")
@@ -162,7 +164,10 @@ def _provider(name: str, section, dropped: list) -> ProviderConfig:
     if upstream is not None and not (isinstance(upstream, str) and urlsplit(upstream).scheme in ("http", "https")
                                      and urlsplit(upstream).netloc):
         raise ConfigError(f"`{name}.upstream` must be an http or https URL")
-    return ProviderConfig(seats, os.path.expanduser(command), upstream)
+    back = section.get("return_max_tokens")
+    if back is not None and (isinstance(back, bool) or not isinstance(back, int) or back < 1):
+        raise ConfigError(f"`{name}.return_max_tokens` must be a number of tokens, 1 or more")
+    return ProviderConfig(seats, os.path.expanduser(command), upstream, back)
 
 
 def load_config(path) -> Config:
@@ -236,6 +241,9 @@ def _extension_source(item) -> ExtensionSource:
 PIN_LIVE = 3600  # a session with no request for this long has no pin: its cache is cold anyway
 PIN_REWRITE = 600  # how old the saved `seen` of a pin may get before the file is written again
 PIN_KEEP = 7200  # pins older than this leave the file
+CHARS_PER_TOKEN = 2.5  # a turn's text per token, measured on Claude Code turns of Portuguese and code (2.3 to 3.1)
+IMAGE_TOKENS = 1600  # what an image or a document of a turn counts in an estimate
+USAGE_SCAN = 65536  # bytes of a response, uncompressed, searched for the usage that counts its context
 RETURN_DELAY = (1, 30)  # seconds: each session's own delay when its account comes back from a reset
 MODEL_WAIT = 3600  # a model's limit with no reset given waits this long
 NO_RESET_HOLD = 6 * 3600  # how long an account stays out when its quota limit gives no reset
@@ -266,6 +274,78 @@ def account_name(folder) -> str:
 def session_mark(session: str) -> str:
     """A session as the diary names it: the first 8 digits of its sha256, never the id itself."""
     return hashlib.sha256(session.encode()).hexdigest()[:8]
+
+
+def estimate_tokens(body: bytes) -> int | None:
+    """A turn's context estimated from its request, when no usage counted it: its text by CHARS_PER_TOKEN, and
+    IMAGE_TOKENS for each image or document. Signatures and base64 data are not text. None when the body is not
+    JSON."""
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    chars, media, stack = 0, 0, [data]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            if value.get("type") in ("image", "document") and isinstance(value.get("source"), dict):
+                media += 1
+                continue
+            stack.extend(v for k, v in value.items() if k not in ("signature", "data"))
+        elif isinstance(value, list):
+            stack.extend(value)
+        elif isinstance(value, str):
+            chars += len(value)
+    return int(chars / CHARS_PER_TOKEN) + media * IMAGE_TOKENS
+
+
+_USAGE = re.compile(rb'"usage"\s*:\s*\{')
+_USAGE_FIELD = re.compile(rb'"(input_tokens|cache_creation_input_tokens|cache_read_input_tokens)"\s*:\s*(\d+)')
+
+
+def usage_tokens(text: bytes) -> int | None:
+    """The context the first usage of a response counts (input, cache written and cache read), once the line that
+    holds it is whole: a stream's `message_start` carries it. None while there is none."""
+    found = _USAGE.search(text)
+    if not found:
+        return None
+    end = text.find(b"\n", found.end())
+    if end < 0:
+        return None
+    fields: dict = {}
+    for name, value in _USAGE_FIELD.findall(text[found.end():end]):
+        fields.setdefault(name, int(value))
+    return sum(fields.values()) if b"input_tokens" in fields else None
+
+
+class UsageReader:
+    """Reads, in the first USAGE_SCAN bytes of a response, the context its usage counts. The body may come as gzip
+    or deflate (the agent asks for it compressed); another encoding is not read. It never raises: what cannot be
+    read is no measure."""
+
+    def __init__(self, encoding: str | None):
+        encoding = (encoding or "identity").strip().lower()
+        self.inflate = (zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip"
+                        else zlib.decompressobj() if encoding == "deflate" else None)
+        self.done = encoding not in ("identity", "gzip", "deflate")
+        self.text = b""
+
+    def feed(self, block: bytes) -> int | None:
+        if self.done:
+            return None
+        try:
+            self.text += self.inflate.decompress(block, USAGE_SCAN) if self.inflate else block[:USAGE_SCAN]
+        except zlib.error:
+            self.done = True
+            return None
+        tokens = usage_tokens(self.text)
+        if tokens is not None or len(self.text) >= USAGE_SCAN:
+            self.done = True
+        return tokens
+
+    def finish(self) -> int | None:
+        """At the end of the response: a usage on its last line, which no newline closed."""
+        return None if self.done else usage_tokens(self.text + b"\n")
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -903,6 +983,7 @@ class Provider:
     def __init__(self, proxy: "Proxy", adapter, section: ProviderConfig):
         self.proxy, self.adapter, self.name = proxy, adapter, adapter.name
         self.queue: list = list(section.queue)
+        self.return_max_tokens = section.return_max_tokens
         self.target = urlsplit(section.upstream or adapter.upstream)
         self.lock = threading.Lock()
         self.mark_: tuple | None = None  # (until, folder) as last set or read back
@@ -1005,10 +1086,11 @@ class Provider:
                 return (seat, *found)
         return None
 
-    def choose(self, origin: Origin = OWN, session: str | None = None, family: str | None = None) -> tuple | None:
+    def choose(self, origin: Origin = OWN, session: str | None = None, family: str | None = None,
+               body: bytes = b"") -> tuple | None:
         """The account of a turn: (seat, headers), or None for the session's own login (also when no account can
-        answer, and the request goes as it came). A live pin wins while its account may answer; otherwise the main
-        first, then the queue."""
+        answer, and the request goes as it came). A live pin wins while its account may answer, unless it is a
+        reserve and the session goes back to the main (`goes_back`); otherwise the main first, then the queue."""
         now = self.clock()
         pin = self.proxy.pin_live(self.name, session, now)
         if pin is not None:
@@ -1018,6 +1100,8 @@ class Provider:
             elif isinstance(pin.account, Path):
                 seat = next((s for s in self.queue if s.dir == pin.account), None)
                 if seat is not None and self.free(seat, origin, family, now):
+                    if self.goes_back(origin, session, family, body, now):
+                        return None
                     found = self.headers(seat)
                     if found:
                         return (seat, *found)
@@ -1028,6 +1112,24 @@ class Provider:
         if self.mark() is None:  # out only for this model: the mark is the account's, and stays as it is
             return self.serve(origin, family)
         return self.follow(origin, family)
+
+    def goes_back(self, origin: Origin, session: str | None, family: str | None, body: bytes, now: float) -> bool:
+        """A session pinned to a reserve goes back to the main once the main may answer again, while its context is
+        within `return_max_tokens`: rereading a small conversation on the main costs little, and a large one stays
+        where its cache is until the session ends. The context is the one the API counted on the session's last
+        turn; with none known, an estimate from the request. Without `return_max_tokens` the pin holds, as ever.
+        The diary says `return` or `stay` once for each time the main comes back."""
+        limit = self.return_max_tokens
+        if limit is None or session is None or not origin.main or not self.main_free(family, now):
+            return False
+        tokens, by = self.proxy.context_of(self.name, session), "usage"
+        if tokens is None:
+            tokens, by = estimate_tokens(body), "estimate"
+        back = tokens is not None and tokens <= limit
+        if self.proxy.decide_return(self.name, session, (self.returns.get((None, None)), back)):
+            self.note(event="return" if back else "stay", session=session_mark(session), tokens=tokens, by=by,
+                      limit=limit, **origin.diary)
+        return back
 
     def follow(self, origin: Origin = OWN, family: str | None = None) -> tuple | None:
         """The account to use while the mark holds; it moves the mark when that is another folder, unless the
@@ -1270,6 +1372,8 @@ class Proxy:
         self.pins: dict = self._load_pins()
         self.delays: dict = {}  # pin key -> the session's own delay at a reset, drawn once
         self.session_account: dict = {}  # pin key -> the diary's last account of the session
+        self.contexts: dict = {}  # pin key -> the context of the session's last turn, as the API counted it
+        self.returning: dict = {}  # pin key -> (the main's comeback, whether the session goes back) last decided
         self._extension_errors: dict = {}  # (extension, hook) -> (when its last line was written, lines kept back)
         self._extension_errors_lock = threading.Lock()
         self._refused: dict = {}  # reason -> when its last `refused` line was written
@@ -1480,7 +1584,8 @@ class Proxy:
     def _write_pins(self, now: float) -> None:
         for key in [k for k, p in self.pins.items() if now - p.seen >= PIN_KEEP]:
             del self.pins[key]
-        for table in (self.delays, self.session_account):  # what a session left behind goes with its pin
+        # what a session left behind goes with its pin
+        for table in (self.delays, self.session_account, self.contexts, self.returning):
             for key in [k for k in table if k not in self.pins]:
                 del table[key]
         data = {k: {"account": str(p.account) if p.account is not None else None, "seen": p.seen}
@@ -1500,6 +1605,24 @@ class Proxy:
                 name = account_name(pin.account)
                 count[name] = count.get(name, 0) + 1
         return count
+
+    def context_of(self, provider: str, session: str) -> int | None:
+        return self.contexts.get(self.pin_key(provider, session))
+
+    def note_context(self, provider: str, session: str | None, tokens: int) -> None:
+        """The context of a session's turn, in tokens, as the API counted it in the response's usage."""
+        if session is None:
+            return
+        with self.pin_lock:  # `_write_pins` prunes this table under the same lock
+            self.contexts[self.pin_key(provider, session)] = tokens
+
+    def decide_return(self, provider: str, session: str, decision: tuple) -> bool:
+        """Keeps the session's answer to the main's comeback; True when it is new (the diary says it once)."""
+        key = self.pin_key(provider, session)
+        with self.pin_lock:
+            new = self.returning.get(key) != decision
+            self.returning[key] = decision
+            return new
 
     def delay(self, provider: str, session: str | None) -> int:
         """A session's delay at a reset, the same for its whole life; a request with no session draws its own."""
@@ -1535,6 +1658,7 @@ class Proxy:
             for name, provider in self.providers.items():
                 section = fresh.providers.get(name)
                 provider.queue = list(section.queue) if section else []
+                provider.return_max_tokens = section.return_max_tokens if section else None
             self.config = self.config._replace(origins=fresh.origins, unknown_origin=fresh.unknown_origin,
                                                no_main=fresh.no_main)
             for provider, index in fresh.dropped:
@@ -1889,8 +2013,9 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(status, json.dumps({"type": "error", "error": {"type": kinds.get(status, "api_error"),
                                                                    "message": f"ondeck: {message}"}}).encode())
 
-    def deliver(self, response: http.client.HTTPResponse) -> None:
-        """The upstream's response as it comes: a stream goes on as a stream."""
+    def deliver(self, response: http.client.HTTPResponse, measure=None) -> None:
+        """The upstream's response as it comes: a stream goes on as a stream. `measure`, for a turn, hears the
+        context the response's usage counts; reading it never holds a block back."""
         self.send_response_only(response.status, response.reason)
         for name, value in response.getheaders():
             if name.lower() not in HOP:
@@ -1905,11 +2030,22 @@ class Handler(BaseHTTPRequestHandler):
         if bodyless:
             response.read()
             return
+        reader = UsageReader(response.getheader("content-encoding")) if measure else None
         while True:
             block = response.read1(65536)
             if not block:
                 break
             self.wfile.write(f"{len(block):x}\r\n".encode() + block + b"\r\n" if chunked else block)
+            if reader is not None:
+                tokens = reader.feed(block)
+                if tokens is not None:
+                    measure(tokens)
+                if reader.done:
+                    reader = None
+        if reader is not None:
+            tokens = reader.finish()
+            if tokens is not None:
+                measure(tokens)
         if chunked:
             self.wfile.write(b"0\r\n\r\n")
         response.read()  # closes the response at its end, so the upstream connection can be used again
@@ -2208,7 +2344,7 @@ class Handler(BaseHTTPRequestHandler):
             if proxy.extensions and not upgrade and self.pinned_to_extension(provider, request, origin):
                 return
             try:
-                current = provider.choose(origin, session, family)
+                current = provider.choose(origin, session, family, body)
             except Exception as error:  # noqa: BLE001 - what cannot be swapped passes as it came
                 provider.note(event="no_switch", reason=type(error).__name__, **origin.diary)
                 current = None
@@ -2291,8 +2427,11 @@ class Handler(BaseHTTPRequestHandler):
                                session)
             if current:
                 provider.check_ceiling(current[0], verdict, origin)
+        measure = None
+        if turn and session is not None and response.status == 200:
+            measure = lambda tokens: proxy.note_context(provider.name, session, tokens)  # noqa: E731
         try:
-            self.deliver(response)
+            self.deliver(response, measure)
         except (http.client.HTTPException, OSError):  # one of the two ends fell mid-stream
             self.close_upstream()
             self.close_connection = True

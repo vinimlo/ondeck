@@ -2,6 +2,11 @@
 
 ## 0.1.0.dev0 (unreleased)
 
+- `claude.return_max_tokens`: once the main account may answer again, a session pinned to a queue account goes
+  back to the main while its context is at most that many tokens, and stays pinned when it is larger. The context
+  is the usage the API counted on the session's last turn, read from the response as it streams (gzip and deflate
+  included) without holding a byte back, or an estimate from the request when no turn was counted yet. Diary:
+  `return` and `stay`, with `tokens`, `by` (`usage` or `estimate`) and `limit`. Without the key nothing changes.
 - A kept upstream connection is checked before it carries a turn: when its socket is readable between requests
   (the upstream closed or reset it), it is dropped and the turn goes on a fresh one. On BSD a reset could let the
   write succeed and surface only in the read, and the turn ended in a 502 the upstream never read.
