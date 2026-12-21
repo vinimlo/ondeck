@@ -153,6 +153,7 @@ because it is whatever your session is logged into.
 | `claude.queue` | | The reserve accounts, in order. Each is an agent config folder with its own login. `ceiling` (1 to 100, optional) takes the account out of the queue once the week's use its responses report reaches that %, until the main account comes back. An item that cannot be read leaves the queue, with a `queue_item_dropped` line in the diary. |
 | `claude.command` | `~/.local/bin/claude` | The Claude Code executable. ondeck runs it in a queue folder (`claude -p ok --model haiku`) only when that folder's token has expired, so Claude Code refreshes its own login. |
 | `claude.upstream` | `https://api.anthropic.com` | Where requests go. Change it only to test against a stand-in. |
+| `claude.return_max_tokens` | none | Once the main account may answer again, a session pinned to a queue account goes back to the main if its context is at most this many tokens, and stays where it is if larger ([below](#going-back-to-the-main-account)). Without it, every pinned session stays. |
 | `codex.queue` | | The same as `claude.queue`, for Codex: each folder is a `CODEX_HOME` with its own ChatGPT login. ondeck reads its `auth.json` again whenever it changes, and never renews the token: when it expires, run `codex` once in that folder. |
 | `codex.upstream` | `https://chatgpt.com` | Where Codex's requests go. Change it only to test against a stand-in. |
 | `origin_header` | `x-ondeck-origin` | A request header naming who sent the request. It never goes upstream. |
@@ -165,6 +166,26 @@ ondeck reads the file again when it changes (its mtime, size or inode): the queu
 `origins` and `unknown_origin` count from the next request on, with a `config_reloaded` line. `port`,
 `extensions` and the rest wait for a restart. A file that cannot be read keeps the config before it, with one
 `config_error` line per change.
+
+### Going back to the main account
+
+A session that a queue account answered is pinned to it: when the main account comes back, the session stays on
+the queue account until it has been quiet for an hour. Its prompt cache lives there, and moving would send the
+whole conversation again, uncached, to the main account. That is the right call for a long session, and a waste
+of the reserve for a short one.
+
+With `return_max_tokens`, a pinned session decides on its first turn after the main account may answer again: a
+context of at most that many tokens goes back to the main account (`return` in the diary), a larger one stays
+(`stay`) until its pin ends, as it would without the key. The check runs on each of its turns while the main
+account may answer, so a session compacted below the limit goes back on its next turn; the return is staggered
+like any other. The context is the one the API counted on the session's last turn (the input, cache written and
+cache read tokens of its usage), read from the response as it streams, gzip or deflate included, without holding
+a byte back. A session with no turn counted yet is estimated from its request: its text at 2.5 characters a
+token, and 1600 tokens for each image or document. The key is read again when the file changes.
+
+```json
+{"claude": {"queue": [{"dir": "~/.claude-b"}], "return_max_tokens": 100000}}
+```
 
 ### An origin with no login of its own
 
@@ -219,7 +240,10 @@ is the first 8 hex digits of its id's sha256. The events: `started`, `switch` (t
 and another folder answers; with `swap: "reconnect"` when it closed the agent's WebSocket so the agent reconnects), `exhausted` (a queue account ran out), `model_wait` and `model_exhausted`
 (one model's own limit), `ceiling`, `no_weekly` (a ceiling with no weekly use to read), `queue_exhausted`,
 `no_reserve` (no queue folder is logged in), `no_token`, `token_refreshed`, `no_refresh`, `pinned` (a
-session's first account), `account` (who answered, each time that changes, with the week's use),
+session's first account), `account` (who answered, each time that changes, with the week's use), `return` and
+`stay` (with `return_max_tokens`: a session pinned to a queue account goes back to the main account or stays, with
+its `tokens`, `by` (`usage` or `estimate`) and the `limit`; once each time the main account comes back, and again
+when the answer changes),
 `no_switch`, `unreachable`, `no_state`, `no_pins`, `queue_item_dropped`, `config_reloaded`, `config_error`,
 `extension_error`, `ws_compressed` (a server compressed a WebSocket message anyway, and it passed unread; once per
 account) and `refused` (`host`: not addressed to ondeck; `browser`: an `Origin` or a cross-site `Sec-Fetch-Site`;
