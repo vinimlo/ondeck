@@ -46,11 +46,12 @@ def test_the_service_runs_the_stable_executable_in_local_bin(make_host, isolated
 def test_without_local_bin_the_one_on_the_path(make_host, tmp_path):
     bin_dir = tmp_path / "elsewhere"
     bin_dir.mkdir()
-    (bin_dir / "ondeck").write_text("#!/bin/sh\n")
-    (bin_dir / "ondeck").chmod(0o755)
+    exe = bin_dir / ("ondeck.exe" if os.name == "nt" else "ondeck")  # Windows finds a command by its extension
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
     host = make_host(env={"PATH": str(bin_dir)})
     argv, fallback = ondeck.service_command(host, host.config_path())
-    assert argv[0] == str(bin_dir / "ondeck") and not fallback
+    assert Path(argv[0]) == exe and not fallback
 
 
 def test_with_no_executable_this_python_runs_the_module_and_says_so(make_host):
@@ -127,12 +128,17 @@ def test_a_failing_system_command_is_exit_1_with_its_words(make_host, capsys):
 # --- Linux ------------------------------------------------------------------------------------------------------
 
 
+def in_unit(path) -> str:
+    """A path as a unit holds it: systemd reads a backslash as an escape, so each one is written twice."""
+    return str(path).replace("\\", "\\\\")
+
+
 def unit_text(exe, path):
     return ("[Unit]\n"
             "Description=ondeck, a local account proxy for coding agents\n"
             "\n"
             "[Service]\n"
-            f'ExecStart="{exe}" "run" "--config" "{path}"\n'
+            f'ExecStart="{in_unit(exe)}" "run" "--config" "{in_unit(path)}"\n'
             "Restart=on-failure\n"
             "RestartSec=5\n"
             "\n"
@@ -164,7 +170,7 @@ def test_linux_quotes_what_systemd_would_read_otherwise(make_host, isolated):
     path.write_text('{"claude": {"queue": []}}')
     ondeck.service(host, "install", path)
     text = (isolated / ".config" / "systemd" / "user" / "ondeck.service").read_text()
-    assert f'"{isolated}/my 100%% $$config/config.json"' in text
+    assert f'"{in_unit(isolated / "my 100%% $$config" / "config.json")}"' in text
 
 
 def test_linux_uninstall_disables_it_and_removes_the_unit(make_host, isolated):

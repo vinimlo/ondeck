@@ -11,7 +11,7 @@ import time
 import urllib.request
 
 import ondeck
-from conftest import ROOT
+from conftest import ROOT, only_ours
 
 
 def test_version_prints_the_version(capsys):
@@ -54,7 +54,9 @@ def test_run_serves_and_status_reads_it(tmp_path, isolated, capsys):
                                                                                            "ceiling": 0}],
                                                            "upstream": "http://127.0.0.1:9"}}))
     env = {**os.environ, "HOME": str(isolated)}
-    process = subprocess.Popen([sys.executable, str(ROOT / "ondeck.py"), "run", "--config", str(config)], env=env,
+    # on Windows a virtual environment's python.exe only starts the real one, which has another pid
+    python = sys._base_executable if os.name == "nt" else sys.executable
+    process = subprocess.Popen([python, str(ROOT / "ondeck.py"), "run", "--config", str(config)], env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for _ in range(100):
@@ -69,13 +71,14 @@ def test_run_serves_and_status_reads_it(tmp_path, isolated, capsys):
         assert status["version"] == ondeck.__version__ and list(status["providers"]) == ["claude"]
         pid = tmp_path / "ondeck.pid"
         assert pid.read_text().strip() == str(process.pid)
-        assert os.name == "nt" or pid.stat().st_mode & 0o777 == 0o600
+        assert only_ours(pid)
         assert ondeck.main(["status", "--config", str(config)]) == 0
         assert json.loads(capsys.readouterr().out)["version"] == ondeck.__version__
     finally:
         process.terminate()
         process.wait(10)
-    assert not (tmp_path / "ondeck.pid").exists()  # a stop takes its pidfile along
+    if os.name != "nt":  # a stop takes its pidfile along; Windows kills at once, and `service stop` removes it there
+        assert not (tmp_path / "ondeck.pid").exists()
     lines = [json.loads(x) for x in (tmp_path / "diary.jsonl").read_text().splitlines()]
     assert [x["event"] for x in lines] == ["queue_item_dropped", "started"]
     assert lines[0] == {**lines[0], "provider": "claude", "index": 1}
