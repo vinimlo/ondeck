@@ -38,6 +38,12 @@ def isolated(tmp_path, monkeypatch):
     return home
 
 
+def only_ours(path) -> bool:
+    """Whether a file is 0600. Windows has no such mode (`st_mode` there only says read-only or not): the person's
+    profile folder is what keeps others out, and there is nothing to check."""
+    return os.name == "nt" or path.stat().st_mode & 0o777 == 0o600
+
+
 # --- a stand-in for the provider's API ----------------------------------------------------------------------
 
 import http.client  # noqa: E402

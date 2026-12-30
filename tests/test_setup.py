@@ -9,7 +9,7 @@ import socket
 import pytest
 
 import ondeck
-from conftest import PROBES, FakeRunner, logged_in, probe
+from conftest import PROBES, FakeRunner, logged_in, only_ours, probe
 from wsfake import codex_home
 
 VERSIONS = {("claude", "--version"): (0, ondeck.TESTED["claude"]),
@@ -81,7 +81,7 @@ def test_setup_yes_writes_everything_and_ends_with_the_doctor(make_host, folders
     assert json.loads(path.read_text()) == {"port": port, "claude": {"queue": [{"dir": "~/.claude-b"},
                                                                              {"dir": "~/.claude-c"}]},
                                             "codex": {"queue": [{"dir": "~/.codex-b"}]}}
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert only_ours(path)
     assert (folders / ".config" / "systemd" / "user" / "ondeck.service").exists()
     assert ["systemctl", "--user", "enable", "--now", "ondeck.service"] in host.runner.lines
     for name in ("shell.zsh", "shell.bash", "shell.ps1"):
@@ -292,7 +292,7 @@ def test_setup_writes_through_a_linked_startup_file(make_host, folders):
     ondeck.setup(host, yes=True, port=free_port())
     assert (folders / ".zshrc").is_symlink() and (folders / ".zshrc").resolve() == real.resolve()
     assert real.read_text() == "export EDITOR=vi\n" + ondeck.source_line(host, "zsh") + "\n"
-    assert real.stat().st_mode & 0o777 == 0o600
+    assert only_ours(real)
 
 
 def test_uninstall_edits_the_file_behind_the_link_and_keeps_its_mode(make_host, folders):
@@ -302,7 +302,7 @@ def test_uninstall_edits_the_file_behind_the_link_and_keeps_its_mode(make_host, 
     ondeck.uninstall(host, host.config_path())
     assert (folders / ".zshrc").is_symlink() and (folders / ".zshrc").resolve() == real.resolve()
     assert real.read_text() == "export EDITOR=vi\n"
-    assert real.stat().st_mode & 0o777 == 0o600
+    assert only_ours(real)
 
 
 def test_uninstall_keeps_the_mode_of_a_plain_startup_file(make_host, folders):
@@ -312,7 +312,7 @@ def test_uninstall_keeps_the_mode_of_a_plain_startup_file(make_host, folders):
     host = host_for(make_host)
     ondeck.setup(host, yes=True, port=free_port())
     ondeck.uninstall(host, host.config_path())
-    assert rc.read_text() == "export EDITOR=vi\n" and rc.stat().st_mode & 0o777 == 0o600
+    assert rc.read_text() == "export EDITOR=vi\n" and only_ours(rc)
 
 
 def test_a_line_of_the_persons_own_that_ends_in_ondeck_is_neither_taken_as_installed_nor_removed(make_host,

@@ -23,7 +23,7 @@ def test_the_smallest_config(tmp_path, isolated):
     assert config.origin_header == "x-ondeck-origin"
     assert config.origins == {} and config.unknown_origin == "all"
     assert config.state_dir == tmp_path
-    assert config.providers["claude"].command == str(isolated / ".local/bin/claude")
+    assert Path(config.providers["claude"].command) == isolated / ".local" / "bin" / "claude"
     assert config.providers["claude"].upstream is None
     assert config.extensions == [] and config.dropped == []
 

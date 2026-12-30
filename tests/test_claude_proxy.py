@@ -25,6 +25,7 @@ from conftest import (
     events,
     logged_in,
     mark_of,
+    only_ours,
     put_mark,
     status_of,
 )
@@ -227,7 +228,7 @@ def test_the_diary_never_holds_a_token_or_a_body(upstream, start, state):
     text = (state / "diary.jsonl").read_text()
     assert "switch" in text
     assert "secret" not in text and "private" not in text
-    assert (state / "diary.jsonl").stat().st_mode & 0o777 == 0o600
+    assert only_ours(state / "diary.jsonl")
 
 
 def test_what_cannot_be_swapped_passes_as_it_came(upstream, start, b, state, monkeypatch):
@@ -383,7 +384,7 @@ def test_the_state_file_is_0600_and_holds_no_token(upstream, start, b, state):
     upstream.answers["main"] = (429, QUOTA, b"limit")
     ask(start(FakeCredential(("secret-token",))))
     path = state / "state.json"
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert only_ours(path)
     assert json.loads(path.read_text()) == {"claude": {"main_out_until": RESET, "answering": str(b)}}
     assert "secret" not in path.read_text()
 
@@ -452,7 +453,7 @@ def test_the_pins_survive_a_restart(upstream, stuck, start):
 
 def test_the_pins_file_is_0600_and_keyed_by_provider(upstream, stuck, b, state):
     path = state / "pins.json"
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert only_ours(path)
     pins = json.loads(path.read_text())
     assert list(pins) == [f"claude:{SID}"] and pins[f"claude:{SID}"]["account"] == str(b)
     assert ondeck.read_pins(path)[f"claude:{SID}"]["account"] == str(b)
@@ -973,9 +974,14 @@ def test_a_kept_connection_the_upstream_reset_is_dropped_before_it_is_used(start
     # The kept connection is checked before reuse, so the turn goes on a fresh one.
     import struct
 
+    answered = threading.Event()
+
     def serve(upstream, connection, index):
         if upstream.read_request(connection) is not None:
             connection.sendall(OK_REPLY)
+        if index:  # only the kept connection is reset
+            return
+        answered.wait(10)  # on Windows a reset also throws away an answer that was not read yet
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         connection.close()
 
@@ -1004,6 +1010,7 @@ def test_a_kept_connection_the_upstream_reset_is_dropped_before_it_is_used(start
     upstream_port = int(upstream.url.rsplit(":", 1)[1].strip("/"))
     c = http.client.HTTPConnection("127.0.0.1", start(url=upstream.url), timeout=10)
     assert ask(0, conn=c)[::2] == (200, b"ok")
+    answered.set()
     time.sleep(0.2)
     assert ask(0, conn=c)[::2] == (200, b"ok")
     assert upstream.requests == 2

@@ -88,6 +88,34 @@ AGENT = """#!/bin/sh
 """
 
 
+# What `claude.cmd` is on Windows, where a file with no extension is found on the PATH but cannot run.
+AGENT_CMD = """@echo off
+(
+echo ANTHROPIC_BASE_URL=%ANTHROPIC_BASE_URL%
+echo ARG=%1
+) > "%AGENT_OUT%\\claude"
+"""
+
+
+def find_shell(name):
+    """The shell a person sources the launcher in, or None. On Windows `bash` by name is System32's, which opens WSL:
+    the one meant here comes with Git."""
+    if os.name != "nt" or name != "bash":
+        return shutil.which(name)
+    git = shutil.which("git")
+    return next((str(p / "bin" / "bash.exe") for p in Path(git).parents if (p / "bin" / "bash.exe").is_file()),
+                None) if git else None
+
+
+FOUND = {name: find_shell(name) for name in ("bash", "zsh")}
+ARGV = {"bash": [FOUND["bash"], "--norc", "--noprofile", "-c"], "zsh": [FOUND["zsh"], "-f", "-c"]}
+
+
+def write_script(path, text):
+    """In bytes: text mode ends each line in CRLF on Windows, and a shell reads the CR as part of the line."""
+    path.write_bytes(text.encode("utf-8"))
+
+
 def open_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -110,15 +138,15 @@ def run_launcher(tmp_path, shell, port, line, env=None):
     bin_dir.mkdir(exist_ok=True)
     out.mkdir(exist_ok=True)
     for name in ("claude", "codex"):
-        (bin_dir / name).write_text(AGENT)
+        write_script(bin_dir / name, AGENT)
         (bin_dir / name).chmod(0o755)
     launcher = tmp_path / f"launcher.{shell}"
-    launcher.write_text(ondeck.launcher_text(shell, port))
+    write_script(launcher, ondeck.launcher_text(shell, port))
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "_CLAUDE_CODE_"))}
-    clean.update(PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", AGENT_OUT=str(out),
+    clean.update(PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", AGENT_OUT=out.as_posix(),
                  HOME=str(tmp_path), **(env or {}))
-    argv = {"bash": ["bash", "--norc", "--noprofile", "-c"], "zsh": ["zsh", "-f", "-c"]}[shell]
-    done = subprocess.run(argv + [f". '{launcher}'; {line}"], env=clean, capture_output=True, text=True, timeout=30)
+    done = subprocess.run(ARGV[shell] + [f". '{launcher.as_posix()}'; {line}"], env=clean, capture_output=True,
+                          text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     seen = {}
     for name in ("claude", "codex"):
@@ -130,7 +158,7 @@ def run_launcher(tmp_path, shell, port, line, env=None):
     return seen, done.stdout
 
 
-SHELLS = [pytest.param(s, marks=pytest.mark.skipif(shutil.which(s) is None, reason=f"no {s} here"))
+SHELLS = [pytest.param(s, marks=pytest.mark.skipif(FOUND[s] is None, reason=f"no {s} here"))
           for s in ("bash", "zsh")]
 
 
@@ -176,8 +204,11 @@ def test_the_powershell_launcher_runs(tmp_path):
         bin_dir, out = tmp_path / "bin", tmp_path / "out"
         bin_dir.mkdir()
         out.mkdir()
-        (bin_dir / "claude").write_text(AGENT)
-        (bin_dir / "claude").chmod(0o755)
+        if os.name == "nt":
+            (bin_dir / "claude.cmd").write_text(AGENT_CMD)
+        else:
+            (bin_dir / "claude").write_text(AGENT)
+            (bin_dir / "claude").chmod(0o755)
         launcher = tmp_path / "launcher.ps1"
         launcher.write_text(ondeck.launcher_text("powershell", port))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "_CLAUDE_CODE_"))}
@@ -188,6 +219,7 @@ def test_the_powershell_launcher_runs(tmp_path):
     finally:
         listener.close()
     assert done.returncode == 0, done.stderr
+    assert (out / "claude").exists(), done.stderr or done.stdout  # pwsh gives 0 for a command that never ran
     lines = (out / "claude").read_text().splitlines()
     assert f"ANTHROPIC_BASE_URL=http://127.0.0.1:{port}" in lines and "ARG=a" in lines
     assert done.stdout.strip().endswith("after=")
@@ -215,13 +247,12 @@ def test_the_probe_tells_another_launcher_from_ondecks_own(tmp_path, shell):
     """The probe script, run by the real shell (no startup files): an alias and a function of the person's own
     are reported, ondeck's own functions are not."""
     launcher = tmp_path / f"launcher.{shell}"
-    launcher.write_text(ondeck.launcher_text(shell, closed_port()))
+    write_script(launcher, ondeck.launcher_text(shell, closed_port()))
     script = ondeck._probe_script(shell, ["claude", "codex"])
-    argv = {"bash": ["bash", "--norc", "--noprofile", "-c"], "zsh": ["zsh", "-f", "-c"]}[shell]
     interactive = "shopt -s expand_aliases\n" if shell == "bash" else ""  # what -i turns on, without reading rc files
 
     def ask(prelude):
-        done = subprocess.run(argv + [interactive + prelude + "\n" + script], capture_output=True, text=True,
+        done = subprocess.run(ARGV[shell] + [interactive + prelude + "\n" + script], capture_output=True, text=True,
                               timeout=30, env={**os.environ, "HOME": str(tmp_path)})
         host = ondeck.Host(home=tmp_path, env={}, system="linux", run=lambda *a, **k: (done.returncode, done.stdout),
                            tty=False, uid=1000)
@@ -229,4 +260,4 @@ def test_the_probe_tells_another_launcher_from_ondecks_own(tmp_path, shell):
 
     assert ask("true") == {}
     assert ask("alias codex='echo x'\nfunction claude { echo mine; }") == {"claude": "function", "codex": "alias"}
-    assert ask(f". '{launcher}'") == {}
+    assert ask(f". '{launcher.as_posix()}'") == {}
