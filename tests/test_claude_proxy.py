@@ -974,9 +974,14 @@ def test_a_kept_connection_the_upstream_reset_is_dropped_before_it_is_used(start
     # The kept connection is checked before reuse, so the turn goes on a fresh one.
     import struct
 
+    answered = threading.Event()
+
     def serve(upstream, connection, index):
         if upstream.read_request(connection) is not None:
             connection.sendall(OK_REPLY)
+        if index:  # only the kept connection is reset
+            return
+        answered.wait(10)  # on Windows a reset also throws away an answer that was not read yet
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         connection.close()
 
@@ -1005,6 +1010,7 @@ def test_a_kept_connection_the_upstream_reset_is_dropped_before_it_is_used(start
     upstream_port = int(upstream.url.rsplit(":", 1)[1].strip("/"))
     c = http.client.HTTPConnection("127.0.0.1", start(url=upstream.url), timeout=10)
     assert ask(0, conn=c)[::2] == (200, b"ok")
+    answered.set()
     time.sleep(0.2)
     assert ask(0, conn=c)[::2] == (200, b"ok")
     assert upstream.requests == 2
